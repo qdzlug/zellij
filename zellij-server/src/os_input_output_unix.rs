@@ -223,8 +223,25 @@ fn handle_openpty(
             .args(&cmd.args)
             .env("ZELLIJ_PANE_ID", &format!("{}", terminal_id))
             .pre_exec(move || -> io::Result<()> {
+                #[cfg(not(target_os = "illumos"))]
                 if libc::login_tty(pid_secondary) != 0 {
                     panic!("failed to set controlling terminal");
+                }
+                // illumos lacks login_tty(3); replicate its behaviour using
+                // primitives that are available.  TIOCSCTTY (0x7484) is defined
+                // in <sys/tty.h> and is exported by the libc crate for illumos.
+                #[cfg(target_os = "illumos")]
+                if libc::setsid() < 0
+                    || libc::ioctl(pid_secondary, libc::TIOCSCTTY, 0) < 0
+                    || libc::dup2(pid_secondary, libc::STDIN_FILENO) < 0
+                    || libc::dup2(pid_secondary, libc::STDOUT_FILENO) < 0
+                    || libc::dup2(pid_secondary, libc::STDERR_FILENO) < 0
+                {
+                    panic!("failed to set controlling terminal");
+                }
+                #[cfg(target_os = "illumos")]
+                if pid_secondary > libc::STDERR_FILENO {
+                    libc::close(pid_secondary);
                 }
                 close_fds::close_open_fds(3, &[]);
                 Ok(())
