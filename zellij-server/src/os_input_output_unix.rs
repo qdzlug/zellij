@@ -85,6 +85,19 @@ impl RawFdAsyncReader {
 impl AsyncReader for RawFdAsyncReader {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, io::Error> {
         let async_fd = self.get_async_fd()?;
+        // illumos: the STREAMS ptm driver delivers zero-length messages on the
+        // master side (for instance while the child is closing the extra slave
+        // fd it used to set up its controlling terminal).  A read() of 0 there
+        // is not EOF, so swallow a bounded number of them.  Treating the first
+        // one as EOF drops the AsyncFd, which closes the master, which hangs up
+        // the slave and SIGHUPs the shell before it has finished exec'ing --
+        // the session then exits immediately with "Bye from Zellij!".
+        // A pane whose process really is gone is torn down by the child reaper
+        // (handle_command_exit -> quit_cb), not by this EOF path.
+        #[cfg(target_os = "illumos")]
+        const MAX_CONSECUTIVE_ZERO_READS: u32 = 16;
+        #[cfg(target_os = "illumos")]
+        let mut consecutive_zero_reads: u32 = 0;
         loop {
             let mut guard = async_fd.readable().await?;
             match guard.try_io(|inner| {
@@ -97,6 +110,19 @@ impl AsyncReader for RawFdAsyncReader {
                     Ok(ret as usize)
                 }
             }) {
+                #[cfg(target_os = "illumos")]
+                Ok(Ok(0)) => {
+                    consecutive_zero_reads += 1;
+                    if consecutive_zero_reads >= MAX_CONSECUTIVE_ZERO_READS {
+                        // The master really is hung up (or we would spin here).
+                        return Ok(0);
+                    }
+                    // Drop the stale readiness so we wait for a fresh event
+                    // instead of busy-looping on it.
+                    guard.clear_ready();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                },
                 Ok(result) => return result,
                 Err(_would_block) => continue,
             }

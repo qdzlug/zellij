@@ -14,6 +14,24 @@ rustup target add x86_64-unknown-illumos
 rustup target add wasm32-wasip1
 ```
 
+Zellij pins its toolchain in `rust-toolchain.toml` (currently 1.95.0) and
+`Cargo.toml` sets `rust-version = "1.95"`, so an older compiler is refused
+outright:
+
+```
+error: rustc 1.93.0 is not supported by the following packages:
+  zellij@0.46.0 requires rustc 1.95
+```
+
+Note that OmniOS/OpenIndiana ship their own Rust in `/opt/ooce/bin`, which
+normally comes *before* `~/.cargo/bin` on `PATH` for non-login shells.  If you
+installed a newer toolchain with rustup, make sure it actually wins:
+
+```sh
+which -a cargo          # /opt/ooce/bin/cargo may shadow ~/.cargo/bin/cargo
+PATH="$HOME/.cargo/bin:$PATH" cargo build --release
+```
+
 ### System packages
 
 You need a C compiler and standard build tools.  On OmniOS:
@@ -101,7 +119,51 @@ zellij-server/src/os_input_output_unix.rs
 `TIOCSCTTY` (value `0x7484`, from `<sys/tty.h>`) is exported by the Rust
 `libc` crate for illumos targets.
 
-This is the **only source change** needed relative to the upstream codebase.
+### Source change required: zero-length reads on the PTY master
+
+illumos PTYs are STREAMS devices, and the `ptm` driver delivers **zero-length
+messages** on the master side — notably while the freshly forked child is
+closing the extra slave fd it used to acquire its controlling terminal.  A
+`read()` returning 0 on the master therefore does **not** mean EOF, unlike on
+Linux.
+
+Upstream treats the first `Ok(0)` as EOF (`terminal_bytes.rs`), which on
+illumos unwinds like this:
+
+1. `read(master)` returns 0 while the pane's shell is still `exec`ing.
+2. `TerminalBytes::listen()` breaks out of its loop and the task ends.
+3. Dropping the task drops `RawFdAsyncReader`, whose `File` owns the master fd,
+   so the master is **closed**.
+4. Closing the master hangs up the slave, so the shell is killed by `SIGHUP`
+   immediately after `execve()`.
+5. The tab now has no panes, the session ends, and the client prints
+   `Bye from Zellij!` about three seconds after startup.
+
+The symptom is a session that appears to start — plugins load, `Loading
+status-bar...` is drawn — and then exits on its own with no error shown to the
+user.  `truss -f` shows it plainly:
+
+```
+13556:  execvex("/usr/bin/bash", ...)  argc = 1
+13556:      Received signal #1, SIGHUP [default]
+13554/8: ioctl(29, TIOCSWINSZ, ...)     Err#9 EBADF   <- master already closed
+```
+
+The fix, in `RawFdAsyncReader::read` in:
+
+```
+zellij-server/src/os_input_output_unix.rs
+```
+
+is to swallow a bounded number of consecutive zero-length reads on illumos
+(clearing the `AsyncFd` readiness each time so we wait for a fresh event rather
+than spinning) instead of reporting EOF.  Panes whose process has genuinely
+exited are still torn down by the child reaper (`handle_command_exit` ->
+`quit_cb`), which is what actually drives pane lifetime — the EOF path is not
+needed for that.
+
+These are the **only two source changes** needed relative to the upstream
+codebase.
 
 ## Running
 
